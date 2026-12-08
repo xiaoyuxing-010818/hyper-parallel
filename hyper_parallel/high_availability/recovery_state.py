@@ -342,13 +342,17 @@ class TrainState:
         self.device = device
         self.generators = dict(generators or {})
         self._pending_rng_state = None
+        self._restore_generation = 0
 
     def capture(self) -> dict[str, Any]:
         """Snapshot separate rank-owned and replica-equivalent state groups."""
-        rng_state = self._capture_rng()
+        # Torchdata may materialize its first iterator while exporting state.
+        # Keep the RNG snapshot after that legitimate initialization draw.
+        loader_state = self.loader.state_dict()
+        rng_state = self.capture_rng()
         rank_state = {
             **rng_state,
-            "loader": self.loader.state_dict()
+            "loader": loader_state
         }
         return clone_metadata(
             {
@@ -359,7 +363,7 @@ class TrainState:
             }
         )
 
-    def _capture_rng(self) -> dict[str, Any]:
+    def capture_rng(self) -> dict[str, Any]:
         """Read random state without exporting loader or replica-provider state."""
         return {
             "rng": {
@@ -374,7 +378,7 @@ class TrainState:
         }
 
     def restore(self, rank_state: Mapping[str, Any], replica_state: Mapping[str, Any]) -> None:
-        """Restore loader/providers and stage RNG until iterator reconstruction finishes.
+        """Restore loader/providers and stage RNG for lifecycle and source reconstruction.
 
         Args:
             rank_state: Rank-specific loader, RNG and generator snapshot.
@@ -392,25 +396,49 @@ class TrainState:
             raise RuntimeError("data loader refused the consumed-data cursor rollback")
         for name, provider in self.replica_providers.items():
             provider.load_state_dict(copy.deepcopy(replica_state[name]))
-        self._pending_rng_state = clone_metadata(
+        self.stage_rng(
             {
                 "rng": rank_state["rng"],
                 "generators": rank_state["generators"]
             }
         )
+        self._restore_generation += 1
 
-    def restore_pending_rng(self) -> None:
-        """Apply pending RNG once after callbacks and iterator reconstruction.
+    @property
+    def restore_generation(self) -> int:
+        """Return the number of successfully loaded training snapshots."""
+        return self._restore_generation
+
+    def stage_rng(self, rng_state: Mapping[str, Any]) -> None:
+        """Stage independent random streams for later lifecycle finalization.
+
+        Args:
+            rng_state: Random streams exported by capture_rng or a saved rank snapshot.
+        """
+        self._pending_rng_state = clone_metadata(rng_state)
+
+    def restore_pending_rng(self) -> bool:
+        """Apply staged RNG and clear it after successful restoration.
 
         Failed application retains the pending state so that the caller can retry.
-        Ordinary epoch initialization without a recovery does not change RNG.
+        Source factories may restage their result to retain normal new-pass draws
+        across epoch finalization. Ordinary epochs without recovery do not change RNG.
+
+        Returns:
+            Whether a staged RNG snapshot was successfully applied.
         """
         if self._pending_rng_state is not None:
-            self._restore_rng(self._pending_rng_state)
+            self.restore_rng(self._pending_rng_state)
             self._pending_rng_state = None
+            return True
+        return False
 
-    def _restore_rng(self, rng_state: Mapping[str, Any]) -> None:
-        """Apply the committed random streams before training consumes restored data."""
+    def restore_rng(self, rng_state: Mapping[str, Any]) -> None:
+        """Apply a snapshot of global, device and registered generator streams.
+
+        Args:
+            rng_state: Random streams exported by capture_rng.
+        """
         rng = rng_state["rng"]
         random.setstate(rng["python"])
         np.random.set_state(rng["numpy"])
