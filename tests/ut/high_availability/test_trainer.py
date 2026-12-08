@@ -27,6 +27,7 @@ import torch
 from hyper_parallel.high_availability.recovery_state import ModelOptimizerState
 from hyper_parallel.data.batching.build_dataloader import FixedBatchDataLoader, RepeatingDataLoader, TokenBatchLoader
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
+from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
@@ -148,6 +149,43 @@ class _CpuBaseTrainer(BaseTrainer):
 
 class TestTrainerReentry(unittest.TestCase):
     """Both Base and Text counter positions must restore the same transaction."""
+
+    def test_receiver_without_loader_reenters_text_and_vlm_epoch(self) -> None:
+        """Feature: Native Trainer reentry without a local loader.
+
+        Description: Restore an input receiver through Text and VLM epoch initialization.
+        Expectation: No iterator is built and committed progress and RNG are restored.
+        """
+        for trainer_type in (TextTrainer, VLMTrainer):
+            with self.subTest(trainer=trainer_type.__name__):
+                base = SimpleNamespace(
+                    train_dataloader=None, lr_scheduler=None, state=TrainerState(),
+                    dataloader_context=DataLoaderParallelContext(build_on_rank=lambda: False),
+                )
+                state = _build_train_state(base, None)
+                self.assertIsNone(base.train_dataloader)
+                self.assertEqual(state.generators, {})
+                saved = state.capture()
+                expected = torch.rand(3)
+                base.state.global_step = 9
+                state.restore(saved["rank_state"], saved["replica_state"])
+                base.recovery = SimpleNamespace(train_state=state)
+                trainer = SimpleNamespace(base=base)
+                self.assertIsNone(trainer_type._create_data_iterator(trainer))
+                self.assertEqual(base.state.global_step, 0)
+                self.assertEqual(state.restore_generation, 1)
+                torch.testing.assert_close(torch.rand(3), expected, rtol=0, atol=0)
+                self.assertFalse(state.restore_pending_rng())
+
+    def test_data_owner_without_loader_is_rejected(self) -> None:
+        """Feature: Reader ownership validation before recovery setup.
+
+        Description: Build recovery state for a data owner with no loader.
+        Expectation: Setup rejects the missing loader instead of accepting a receiver.
+        """
+        base = SimpleNamespace(train_dataloader=None, dataloader_context=DataLoaderParallelContext())
+        with self.assertRaisesRegex(ValueError, "ranks that own data input"):
+            _build_train_state(base, None)
 
     def test_ordinary_factory_matches_loader_without_recovery(self) -> None:
         """Feature: Installing recovery must preserve ordinary epoch random consumption.

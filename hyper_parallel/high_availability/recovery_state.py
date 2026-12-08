@@ -320,7 +320,7 @@ class ModelOptimizerState:
 class TrainState:
     """Capture rank-owned RNG/cursor and replica-equivalent training providers.
 
-    The loader and replica providers must implement collective-free
+    A local loader and replica providers must implement collective-free
     state_dict/load_state_dict. Loader/RNG/Generators retain target-rank
     state; every replica provider may use the donor's same-step snapshot.
     Iterator recreation follows rollback in the original training body.
@@ -331,7 +331,8 @@ class TrainState:
         """Bind rank-specific state and replica-equivalent provider objects.
 
         Args:
-            loader: Stateful loader describing the consumed cursor and pending data.
+            loader: Stateful loader describing the consumed cursor and pending data,
+                or None on ranks receiving input from peers without local data state.
             replica_providers: Named stateful objects interchangeable between full replicas.
             device: Optional device API exposing RNG get/set operations.
             generators: Explicit rank-specific Torch generators keyed by name.
@@ -348,7 +349,7 @@ class TrainState:
         """Snapshot separate rank-owned and replica-equivalent state groups."""
         # Torchdata may materialize its first iterator while exporting state.
         # Keep the RNG snapshot after that legitimate initialization draw.
-        loader_state = self.loader.state_dict()
+        loader_state = self.loader.state_dict() if self.loader is not None else None
         rng_state = self.capture_rng()
         rank_state = {
             **rng_state,
@@ -392,7 +393,10 @@ class TrainState:
             raise RuntimeError("replica training state provider schema mismatch")
         if set(rank_state["generators"]) != set(self.generators):
             raise RuntimeError("custom RNG generator schema mismatch")
-        if self.loader.load_state_dict(copy.deepcopy(rank_state["loader"])) is False:
+        loader_state = rank_state["loader"]
+        if (self.loader is None) != (loader_state is None):
+            raise RuntimeError("data loader ownership mismatch between saved state and local rank")
+        if self.loader is not None and self.loader.load_state_dict(copy.deepcopy(loader_state)) is False:
             raise RuntimeError("data loader refused the consumed-data cursor rollback")
         for name, provider in self.replica_providers.items():
             provider.load_state_dict(copy.deepcopy(replica_state[name]))

@@ -193,6 +193,9 @@ class _TrainerProgress:
 def _build_train_state(base: Any, device: Any) -> TrainState:
     """Build the recovery state from the Trainer's loader and state providers."""
     base.train_dataloader = unwrap_recovery_loader(base.train_dataloader)
+    dataloader_context = getattr(base, "dataloader_context", None)
+    if base.train_dataloader is None and dataloader_context is not None and dataloader_context.build_on_rank():
+        raise ValueError("worker recovery requires a stateful loader on ranks that own data input")
     replica_providers = {"progress": _TrainerProgress(base)}
     schedulers = base.lr_scheduler if isinstance(base.lr_scheduler, list) else [base.lr_scheduler]
     replica_providers.update({f"scheduler_{index}": scheduler for index, scheduler in enumerate(schedulers)
